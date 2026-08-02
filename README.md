@@ -73,7 +73,7 @@ The notebooks demonstrate how to:
 
 Clone the repository:
 ```bash
-git clone https://github.com/sahiljoshi515/RACE_Attention.git
+git clone https://github.com/stempractice-ai/RACE_Attention.git
 cd RACE_Attention
 ```
 
