@@ -3,6 +3,7 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 os.environ["OBJC_DISABLE_INITIALIZE_FORK_SAFETY"] = "YES"  # allow fork()-based DataLoader workers after Metal init (macOS/MPS)
 import torch
 from torch.utils.data import Dataset, DataLoader
+from torch.utils.checkpoint import checkpoint
 import tiktoken
 from torch import nn
 from datasets import load_dataset
@@ -17,7 +18,7 @@ from contextlib import nullcontext
 from torch.nn import GELU
 
 
-MPS_MEMORY_CAP_GIB = 12.0  # hard cap for MPS allocator to avoid OOM hangs across epochs
+MPS_MEMORY_CAP_GIB = 24.0  # hard cap for MPS allocator to avoid OOM hangs across epochs
 
 
 def _apply_mps_memory_cap(cap_gib: float = MPS_MEMORY_CAP_GIB):
@@ -387,14 +388,27 @@ class LMModel(nn.Module):
         elif isinstance(module, nn.Embedding):
             torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
-    def forward(self, x):
+    def forward_hidden(self, x):
+        """Embeddings + blocks + final norm, stopping short of the vocab
+        projection -- lets callers project to vocab in chunks instead of
+        materializing the full [B, T, vocab_size] logits at once."""
         B, T = x.shape
         pos = torch.arange(T, device=x.device).unsqueeze(0)
         x = self.tok_emb(x) + self.pos_emb(pos)
         x = self.drop_emb(x)
-        x = self.blocks(x)
-        x = self.final_norm(x)
-        return self.out_head(x)
+        if self.training:
+            # Recompute each block's activations during backward instead of
+            # keeping all n_layers of them live at once -- at long context
+            # lengths the retained ACE prefix-sum tensors across every block
+            # otherwise exceed the MPS memory cap.
+            for block in self.blocks:
+                x = checkpoint(block, x, use_reentrant=False)
+        else:
+            x = self.blocks(x)
+        return self.final_norm(x)
+
+    def forward(self, x):
+        return self.out_head(self.forward_hidden(x))
 
 # ----------------------------------- RACE Model ------------------------------------------
 
@@ -943,8 +957,43 @@ def free_running_report(model, val_tokens, decode, device, ctx,
     return "\n".join(lines)
 
 
+def chunked_lm_loss(hidden, targets, out_head, chunk_size=4096, compute_acc=False):
+    """Cross-entropy over the LM head, computed one token-chunk at a time.
+    Each chunk's [chunk, vocab_size] logits (and cross_entropy's softmax
+    buffers) are recomputed during backward via checkpointing and discarded
+    before the next chunk -- at long context lengths the full
+    [B*T, vocab_size] logits tensor is itself multiple GiB, on top of the
+    similarly-sized softmax buffers cross_entropy needs, so materializing it
+    in one shot (even under no_grad, e.g. validation) is the dominant memory
+    cost. Under no_grad, h_chunk.requires_grad is False and the checkpoint
+    call is skipped -- same chunking, no recompute overhead."""
+    B, T, E = hidden.shape
+    hidden = hidden.reshape(-1, E)
+    targets = targets.reshape(-1)
+    N = hidden.shape[0]
+    total_loss = hidden.new_zeros(())
+    total_correct = hidden.new_zeros(()) if compute_acc else None
+    for start in range(0, N, chunk_size):
+        end = min(start + chunk_size, N)
+        h_chunk = hidden[start:end]
+        y_chunk = targets[start:end]
+        if h_chunk.requires_grad:
+            logits_chunk = checkpoint(out_head, h_chunk, use_reentrant=False)
+        else:
+            logits_chunk = out_head(h_chunk)
+        total_loss = total_loss + F.cross_entropy(
+            logits_chunk, y_chunk, reduction="sum")
+        if compute_acc:
+            total_correct = total_correct + (logits_chunk.argmax(-1) == y_chunk).sum()
+    mean_loss = total_loss / N
+    if compute_acc:
+        return mean_loss, total_correct / N
+    return mean_loss
+
+
 def train_model_simple(model, train_loader, val_loader, optimizer, device, num_epochs, cfg,
-                       grad_accum_steps=1, attn_type="race", save_dir="checkpoints"):
+                       grad_accum_steps=1, attn_type="race", save_dir="checkpoints",
+                       ce_chunk_size=4096):
     train_losses, val_losses, train_ppls, val_ppls = [], [], [], []
     train_accs, val_accs, train_times, val_times = [], [], [], []
     K, L, M = cfg.get("K", None), cfg.get("L", None), cfg.get("M", None)
@@ -1004,8 +1053,8 @@ def train_model_simple(model, train_loader, val_loader, optimizer, device, num_e
             for x, y in tqdm(train_loader, desc=f"Epoch {epoch}"):
                 x, y = x.to(device), y.to(device)
                 with _amp_ctx(device):
-                    logits = model(x)
-                    loss = F.cross_entropy(logits.flatten(0, 1), y.flatten())
+                    hidden = model.forward_hidden(x)
+                    loss = chunked_lm_loss(hidden, y, model.out_head, chunk_size=ce_chunk_size)
 
                 # scale for accumulation
                 (loss / grad_accum_steps).backward()
@@ -1049,9 +1098,11 @@ def train_model_simple(model, train_loader, val_loader, optimizer, device, num_e
             with torch.no_grad(), _amp_ctx(device):
                 for x, y in val_loader:
                     x, y = x.to(device), y.to(device)
-                    logits = model(x)
-                    loss = F.cross_entropy(logits.flatten(0, 1), y.flatten())
-                    val_acc_total  += (logits.argmax(-1) == y).float().mean()
+                    hidden = model.forward_hidden(x)
+                    loss, acc = chunked_lm_loss(
+                        hidden, y, model.out_head,
+                        chunk_size=ce_chunk_size, compute_acc=True)
+                    val_acc_total  += acc
                     val_loss_total += loss
             val_time = time.time() - t1
             val_times.append(val_time)
@@ -1132,6 +1183,18 @@ def main():
     parser.add_argument("--attn-type", choices=["race", "gpt", "angular"], default="race")
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--grad-accum-steps", type=int, default=1,
+                        help="Accumulate gradients over this many batches "
+                             "before each optimizer step, to simulate a "
+                             "larger effective batch size at lower peak "
+                             "memory (effective batch = batch-size * "
+                             "grad-accum-steps).")
+    parser.add_argument("--ce-chunk-size", type=int, default=4096,
+                        help="Token-chunk size for the LM-head cross-entropy "
+                             "loss. Smaller chunks lower peak memory at long "
+                             "context lengths (the full [B*T, vocab_size] "
+                             "logits tensor is otherwise several GiB) at "
+                             "some recompute cost.")
     parser.add_argument("--dataset", choices=["wikitext", "wikitext2", "ptb"], default="wikitext")
     parser.add_argument("--save-dir", default="checkpoints")
     parser.add_argument("--lr", type=float, default=6e-4)
@@ -1140,6 +1203,9 @@ def main():
                         help="DataLoader worker processes (0 = load in main "
                              "process). Note: __getitem__ here is a trivial "
                              "tensor slice, so >0 rarely speeds training up.")
+    parser.add_argument("--context-length", type=int, default=CONFIG["context_length"],
+                        help="Sequence length (T) for training windows, "
+                             "position embeddings, and the causal mask.")
     args = parser.parse_args()
 
     device = pick_device()
@@ -1147,13 +1213,16 @@ def main():
     print(f"DataLoader workers: {NUM_WORKERS}"
           + (" (fork context)" if NUM_WORKERS else ""))
 
+    CONFIG["context_length"] = args.context_length
+
     if args.dataset == "wikitext":
         train_loader, val_loader = load_wikitext(batch_size=args.batch_size)
     elif args.dataset == "wikitext2":
         train_loader, val_loader = load_wikitext(
             batch_size=args.batch_size, config_name="wikitext-2-raw-v1")
     else:
-        train_loader, val_loader = load_ptb(batch_size=args.batch_size)
+        train_loader, val_loader = load_ptb(
+            context_len=args.context_length, batch_size=args.batch_size)
 
     attn_type = _gate_attn_type(args.attn_type, CONFIG["context_length"])
 
@@ -1184,6 +1253,7 @@ def main():
     train_model_simple(
         model, train_loader, val_loader, optimizer, device,
         num_epochs=args.epochs, cfg=CONFIG, attn_type=attn_type, save_dir=args.save_dir,
+        grad_accum_steps=args.grad_accum_steps, ce_chunk_size=args.ce_chunk_size,
     )
 
 
