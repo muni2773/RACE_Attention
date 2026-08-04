@@ -16,3 +16,7 @@ chat/weights/
 # venvs / caches
 .venv/
 .uv-cache/
+
+# Trained checkpoints — too large for git (see notebooks/checkpoints/README.md),
+# hosted on OCI Object Storage instead.
+notebooks/checkpoints/*.pt
