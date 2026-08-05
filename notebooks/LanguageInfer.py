@@ -111,7 +111,11 @@ class LMModel(nn.Module):
         x = self.tok_emb(x) + self.pos_emb(pos)
         x = self.drop_emb(x)
         x = self.blocks(x)
-        x = self.final_norm(x)
+        # generate() only ever needs the last position's logits; running
+        # out_head over the full [B, T, emb_dim] sequence materializes a
+        # [B, T, vocab_size] tensor every decode step (e.g. ~3.3GB at
+        # T=51000, vocab=16384) just to slice one row out of it.
+        x = self.final_norm(x[:, -1:, :])
         return self.out_head(x)
 
 # ----------------------------------- RACE Model ------------------------------------------
@@ -558,10 +562,19 @@ def generate(model, idx, max_new_tokens, context_length, temperature=1.0, top_k=
         logits   = logits / max(temperature, 1e-6)
         if top_k is not None:
             v, _   = torch.topk(logits, min(top_k, logits.size(-1)))
-            logits = logits.masked_fill(logits < v[:, [-1]], float("-inf"))
+            logits = logits.masked_fill(logits < v[:, -1:], float("-inf"))
         probs    = torch.softmax(logits, dim=-1)
         idx_next = torch.multinomial(probs, num_samples=1)
         idx      = torch.cat([idx, idx_next], dim=1)
+        # idx_cond's length grows by one token every step, so RACE's O(T)
+        # prefix-sum buffers (BatchedACE.forward) never come back the same
+        # shape twice. MPS's caching allocator can't reuse the previous
+        # step's freed blocks against a new size, so they pile up instead
+        # of being reclaimed -- unified memory (backing both process RSS and
+        # the OS swapfile) ratchets toward the machine's full capacity over
+        # a long generation loop. Release them explicitly every step.
+        if idx.device.type == "mps" and hasattr(torch.mps, "empty_cache"):
+            torch.mps.empty_cache()
     return idx
 
 
