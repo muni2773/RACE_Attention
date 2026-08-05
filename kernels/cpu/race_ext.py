@@ -33,8 +33,24 @@ def _omp_flags():
                     break
         if not omp:
             raise SystemExit("libomp not found. `brew install libomp` or set LIBOMP_PREFIX")
+        # Header-only from Homebrew's libomp (for the `#pragma omp` the
+        # preprocessor needs) -- deliberately NOT linking Homebrew's
+        # lib/libomp.dylib. torch itself bundles and loads its own
+        # libomp.dylib (ATen's CPU parallel backend is OpenMP), so linking a
+        # second, distinct libomp binary puts two independent OpenMP
+        # runtimes in one process. That's flagged at load time ("OMP: Error
+        # #15: ... already initialized") and setting KMP_DUPLICATE_LIB_OK=1
+        # to push past the warning doesn't make it safe: two runtimes
+        # racing over the same core/thread-affinity state segfaults on
+        # first use here (torch 2.12 / macOS arm64), reproduced with the
+        # unmodified kernel before this fix.
+        #
+        # torch.utils.cpp_extension.load() already links Python extension
+        # modules with `-undefined dynamic_lookup` (standard for CPython
+        # bundles on macOS), so leaving libomp unlinked here lets the
+        # OpenMP symbols resolve lazily, at import time, against the single
+        # libomp torch already loaded -- one shared runtime, no duplicate.
         cflags += ["-Xpreprocessor", "-fopenmp", f"-I{omp}/include"]
-        ldflags += [f"-L{omp}/lib", "-lomp", f"-Wl,-rpath,{omp}/lib"]
     else:
         cflags += ["-fopenmp"]
         ldflags += ["-fopenmp"]

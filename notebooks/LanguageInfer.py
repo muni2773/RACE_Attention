@@ -80,6 +80,7 @@ class LMModel(nn.Module):
         attn_type ∈ {"gpt","angular","race"}
         """
         super().__init__()
+        self.attn_type = attn_type
         self.tok_emb = nn.Embedding(cfg["vocab_size"], cfg["emb_dim"])
         self.pos_emb = nn.Embedding(cfg["context_length"], cfg["emb_dim"])
         self.drop_emb= nn.Dropout(cfg["drop_rate"])
@@ -100,17 +101,24 @@ class LMModel(nn.Module):
         else:
             raise ValueError(attn_type)
 
-        # build n_layers of whichever block
-        self.blocks = nn.Sequential(
-            *[AttnBlock(cfg) for _ in range(cfg["n_layers"])]
-        )
+        # build n_layers of whichever block. RACE blocks need to be looped
+        # over individually (not nn.Sequential) so forward_prefill/forward_step
+        # can thread a per-layer cache through -- ModuleList uses the same
+        # "0","1",... child names as Sequential, so state_dict keys are
+        # unaffected and existing checkpoints still load.
+        layers = [AttnBlock(cfg) for _ in range(cfg["n_layers"])]
+        self.blocks = nn.ModuleList(layers) if attn_type == "race" else nn.Sequential(*layers)
 
     def forward(self, x):
         B, T = x.shape
         pos = torch.arange(T, device=x.device).unsqueeze(0)
         x = self.tok_emb(x) + self.pos_emb(pos)
         x = self.drop_emb(x)
-        x = self.blocks(x)
+        if self.attn_type == "race":
+            for block in self.blocks:
+                x = block(x)
+        else:
+            x = self.blocks(x)
         # generate() only ever needs the last position's logits; running
         # out_head over the full [B, T, emb_dim] sequence materializes a
         # [B, T, vocab_size] tensor every decode step (e.g. ~3.3GB at
@@ -118,7 +126,136 @@ class LMModel(nn.Module):
         x = self.final_norm(x[:, -1:, :])
         return self.out_head(x)
 
+    def forward_prefill(self, x):
+        """RACE only: process an initial chunk of token ids [B,T] and return
+        (logits[B,1,V], cache) -- cache is a list of per-layer (A,B) states
+        to seed forward_step()'s O(1) incremental decoding."""
+        assert self.attn_type == "race", "forward_prefill is RACE-only"
+        B, T = x.shape
+        pos = torch.arange(T, device=x.device).unsqueeze(0)
+        h = self.drop_emb(self.tok_emb(x) + self.pos_emb(pos))
+        cache = []
+        for block in self.blocks:
+            h, state = block.forward_prefill(h)
+            cache.append(state)
+        out = self.final_norm(h[:, -1:, :])
+        return self.out_head(out), cache
+
+    def forward_step(self, x_last, cache, pos):
+        """RACE only: O(1) update given the single newest token id x_last
+        [B,1], its absolute sequence position `pos`, and the per-layer cache
+        from forward_prefill()/forward_step(). Returns (logits[B,1,V], cache)."""
+        assert self.attn_type == "race", "forward_step is RACE-only"
+        pos_ids = torch.full((x_last.shape[0], 1), pos, device=x_last.device, dtype=torch.long)
+        h = self.drop_emb(self.tok_emb(x_last) + self.pos_emb(pos_ids))
+        new_cache = []
+        for block, state in zip(self.blocks, cache):
+            h, state = block.forward_step(h, state)
+            new_cache.append(state)
+        out = self.final_norm(h)
+        return self.out_head(out), new_cache
+
 # ----------------------------------- RACE Model ------------------------------------------
+
+_RACE_KERNEL = None
+_RACE_KERNEL_FAILED = False
+_RACE_KERNEL_HEALTHY = None  # None = not probed yet, else bool
+
+_KERNELS_CPU_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "kernels", "cpu"
+)
+
+
+def _race_kernel_healthy():
+    """A JIT extension that imports fine can still crash the interpreter --
+    on this repo's own torch 2.12/macOS-arm64 combo, race_prefix_mean_flat
+    segfaults on its very first call (reproduces with the unmodified kernel
+    source, so it's a pre-existing OpenMP/ABI issue, not something wired up
+    here). A native segfault can't be caught with try/except, so probe it
+    once in a throwaway subprocess before ever trusting it in-process."""
+    global _RACE_KERNEL_HEALTHY
+    if _RACE_KERNEL_HEALTHY is not None:
+        return _RACE_KERNEL_HEALTHY
+    import subprocess
+    import sys
+    probe = (
+        "import torch\n"
+        "from race_ext import load_race\n"
+        "race = load_race(verbose=False)\n"
+        "w = torch.ones(2, 3, dtype=torch.float32)\n"
+        "v = torch.ones(2, 3, 4, dtype=torch.float32)\n"
+        "race.race_prefix_mean_flat_state(w, v, 1e-6)\n"
+        "print('OK')\n"
+    )
+    try:
+        env = dict(os.environ, KMP_DUPLICATE_LIB_OK="TRUE")
+        result = subprocess.run(
+            [sys.executable, "-c", probe],
+            cwd=_KERNELS_CPU_DIR, env=env,
+            capture_output=True, text=True, timeout=120,
+        )
+        _RACE_KERNEL_HEALTHY = (result.returncode == 0 and "OK" in result.stdout)
+        if not _RACE_KERNEL_HEALTHY:
+            print("race_ext CPU kernel probe failed "
+                  f"(returncode={result.returncode}); falling back to PyTorch cumsum. "
+                  f"stderr tail: {result.stderr[-500:]}")
+    except Exception as e:
+        print(f"race_ext CPU kernel probe errored ({e}); falling back to PyTorch cumsum.")
+        _RACE_KERNEL_HEALTHY = False
+    return _RACE_KERNEL_HEALTHY
+
+
+def _load_race_kernel():
+    """Lazily JIT-load the CPU race_pref extension (kernels/cpu/race_pref.cpp),
+    after confirming in a subprocess probe that it won't segfault. Returns
+    None if it can't be built or fails the health probe, so callers fall
+    back to the pure-PyTorch path instead of crashing."""
+    global _RACE_KERNEL, _RACE_KERNEL_FAILED
+    if _RACE_KERNEL is not None or _RACE_KERNEL_FAILED:
+        return _RACE_KERNEL
+    if not _race_kernel_healthy():
+        _RACE_KERNEL_FAILED = True
+        return None
+    try:
+        import sys
+        if _KERNELS_CPU_DIR not in sys.path:
+            sys.path.insert(0, _KERNELS_CPU_DIR)
+        os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+        from race_ext import load_race
+        _RACE_KERNEL = load_race(verbose=False)
+    except Exception as e:
+        print(f"race_ext CPU kernel unavailable ({e}); falling back to PyTorch cumsum.")
+        _RACE_KERNEL_FAILED = True
+        _RACE_KERNEL = None
+    return _RACE_KERNEL
+
+
+def _race_kernel_available():
+    return _load_race_kernel() is not None
+
+
+def _race_prefix_mean_kernel(probsK, V2, eps):
+    """Fused CPU replacement for the causal cumsum below: probsK[N,T,L,R],
+    V2[N,T,d_k] -> E[N,T,L,R,d_k], A_final[N,L,R], B_final[N,L,R,d_k].
+    Runs on CPU regardless of probsK/V2's device (only the CPU extension
+    exists; kernels/gpu is CUDA-only and doesn't apply on Apple Silicon)."""
+    N, T, L, R = probsK.shape
+    dk = V2.shape[-1]
+    race = _load_race_kernel()
+    orig_device, orig_dtype = probsK.device, V2.dtype
+
+    w = probsK.permute(0, 2, 3, 1).reshape(N * L * R, T).contiguous().to("cpu", torch.float32)
+    v = (V2.unsqueeze(1).unsqueeze(1).expand(N, L, R, T, dk)
+         .reshape(N * L * R, T, dk).contiguous().to("cpu", torch.float32))
+
+    E_flat, A_final_flat, B_final_flat = race.race_prefix_mean_flat_state(w, v, eps)
+
+    E = (E_flat.view(N, L, R, T, dk).permute(0, 3, 1, 2, 4)
+         .contiguous().to(orig_device, orig_dtype))
+    A_final = A_final_flat.view(N, L, R).to(orig_device, orig_dtype)
+    B_final = B_final_flat.view(N, L, R, dk).to(orig_device, orig_dtype)
+    return E, A_final, B_final
+
 
 class BatchedACE(nn.Module):
     """
@@ -157,8 +294,11 @@ class BatchedACE(nn.Module):
         # # learnable temperature
         # self.logit_temp = nn.Parameter(torch.log(torch.tensor(1.0)))
 
-    def forward(self, Khf, Vhf, Qhf):
-        # [M, B, T, H, d_k]
+    def _project(self, Khf, Vhf, Qhf):
+        """Shared prefix of forward()/forward_prefill()/forward_step(): project
+        K/Q into soft-hash bucket probabilities. Returns
+        (probsK, probsQ, V2, N, T) each [N,T,L,R] / [N,T,d_k], agnostic to
+        share_planes (both branches converge to the same output shapes)."""
         M, B, T, H, dk = Khf.shape
         assert M == self.M and dk == self.d_k
         scale = math.sqrt(dk)
@@ -200,23 +340,86 @@ class BatchedACE(nn.Module):
         probsK  = F.softmax(logitsK, dim=-1)
         logitsQ = (projQ.tanh().div(scale) @ self.protos_T)
         probsQ  = F.softmax(logitsQ, dim=-1)
+        return probsK, probsQ, V2, N, T
 
-        # 2) causal prefix sums
-        A_pref = probsK.cumsum(dim=1)                                    # [N, T, L, R]
-        B_pref = (probsK.unsqueeze(-1) * V2.unsqueeze(2).unsqueeze(3)).cumsum(dim=1)                                       # [N, T, L, R, d_k]
-        E_pref = B_pref.div(A_pref.unsqueeze(-1).add(1e-6))              # [N, T, L, R, d_k]
+    def forward(self, Khf, Vhf, Qhf):
+        """Full causal forward over T, gradient-safe (used by training).
+        Delegates to forward_prefill() and discards the cache."""
+        out, _ = self.forward_prefill(Khf, Vhf, Qhf)
+        return out
 
-        S      = self.L * self.R
+    def forward_prefill(self, Khf, Vhf, Qhf, use_kernel=None):
+        """Causal forward over an initial chunk of T positions. Returns
+        (out[M,B,T,H,d_k], state) where state=(A,B) are the running
+        prefix-sum totals as of position T-1 -- the seed for forward_step()'s
+        O(1) incremental decoding."""
+        M, B, T, H, dk = Khf.shape
+        probsK, probsQ, V2, N, T = self._project(Khf, Vhf, Qhf)
+        L, R = self.L, self.R
+        eps = 1e-6
 
-        # 3) lookup via one batched bmm
+        if use_kernel is None:
+            # Autograd isn't wired through the kernel, so only take it when
+            # no gradient is needed (inference); training keeps the original
+            # cumsum path unchanged. And only when K/V/Q are already on CPU:
+            # on MPS, measured end-to-end on the real checkpoint (T=~75000),
+            # the kernel path is slower (1.81s vs 1.02s) than MPS's native
+            # cumsum -- the CPU<->MPS transfer plus replicating V across L*R
+            # buckets outweighs the fused-loop win. The kernel earns its
+            # keep on genuine CPU inference (measured ~18x over the PyTorch
+            # cumsum reference at NS=48,T=20000,D=64), not as a detour to
+            # accelerate MPS.
+            use_kernel = (
+                not torch.is_grad_enabled()
+                and Khf.device.type == "cpu"
+                and _race_kernel_available()
+            )
+
+        if use_kernel:
+            E_pref, A_final, B_final = _race_prefix_mean_kernel(probsK, V2, eps)
+        else:
+            A_pref = probsK.cumsum(dim=1)                                    # [N, T, L, R]
+            B_pref = (probsK.unsqueeze(-1) * V2.unsqueeze(2).unsqueeze(3)).cumsum(dim=1)  # [N, T, L, R, d_k]
+            E_pref = B_pref.div(A_pref.unsqueeze(-1).add(eps))               # [N, T, L, R, d_k]
+            A_final = A_pref[:, -1]
+            B_final = B_pref[:, -1]
+
+        S = L * R
+
+        # lookup via one batched bmm
         out2 = torch.bmm(
             probsQ.view(N*T, 1, S),            # [N*T, 1, S]
             E_pref.contiguous().view(N*T, S, dk)            # [N*T, S, d_k]
         ).view(N, T, dk)                       # --> [N, T, d_k]
 
-        # 4) reshape back --> [M, B, T, H, d_k]
+        # reshape back --> [M, B, T, H, d_k]
         out = out2.view(M, B, H, T, dk).permute(0,1,3,2,4)
-        return out
+        return out, (A_final, B_final)
+
+    def forward_step(self, Khf, Vhf, Qhf, state):
+        """O(1) incremental update for a single new position (T=1), given the
+        (A,B) cache from forward_prefill()/forward_step(). Never touches the
+        prior T positions -- avoids the O(T) recompute that forward_prefill
+        pays once per generate() call, not once per token."""
+        M, Bsz, T, H, dk = Khf.shape
+        assert T == 1, "forward_step handles exactly one new position at a time"
+        probsK, probsQ, V2, N, T = self._project(Khf, Vhf, Qhf)
+        L, R = self.L, self.R
+        A_prev, B_prev = state
+
+        w = probsK[:, 0]                                                  # [N, L, R]
+        v = V2[:, 0]                                                       # [N, d_k]
+        A_state = A_prev + w                                               # [N, L, R]
+        B_state = B_prev + w.unsqueeze(-1) * v.unsqueeze(1).unsqueeze(1)   # [N, L, R, d_k]
+        E = B_state.div(A_state.unsqueeze(-1).add(1e-6))                   # [N, L, R, d_k]
+
+        S = L * R
+        out2 = torch.bmm(
+            probsQ.view(N, 1, S),
+            E.contiguous().view(N, S, dk)
+        ).view(N, 1, dk)
+        out = out2.view(M, Bsz, H, 1, dk).permute(0, 1, 3, 2, 4)
+        return out, (A_state, B_state)
 
 class RACEAttention(nn.Module):
     """Multi‑head wrapper around BatchedACE."""
@@ -234,20 +437,44 @@ class RACEAttention(nn.Module):
                        self.d_k, K, L, M, device=device
                    )
 
-    def forward(self, x):
+    def _qkv(self, x):
         B, T, _ = x.shape
-        # split heads
         Q = self.q(x).view(B, T, self.h, self.d_k)
         K = self.k(x).view(B, T, self.h, self.d_k)
         V = self.v(x).view(B, T, self.h, self.d_k)
-        # pack M ensembles
         pack = lambda z: z.unsqueeze(0).expand(self.M, -1, -1, -1, -1)
-        Khf, Vhf, Qhf = pack(K), pack(V), pack(Q)
-        # single-shot causal ACE
+        return pack(K), pack(V), pack(Q), B, T
+
+    def _merge(self, out_h, B, T):
+        # merge ensembles & heads: [M,B,T,H,d_k] -> [B,T,H*d_k].
+        # mean(0) alone already yields [B,T,H,d_k], the right order to
+        # flatten heads per position -- no permute needed (a prior version
+        # here added .permute(0,2,1,3) before the view, which reads the
+        # flattened [B,H,T,d_k] buffer back out as [B,T,H*d_k]: that scrambles
+        # heads across positions in a way that depends on the *current* T,
+        # so it entangled different generation steps instead of being causal
+        # per position).
+        return out_h.mean(0).contiguous().view(B, T, -1)
+
+    def forward(self, x):
+        Khf, Vhf, Qhf, B, T = self._qkv(x)
         out_h = self.ace(Khf, Vhf, Qhf)       # [M, B, T, H, d_k]
-        # merge ensembles & heads
-        out   = out_h.mean(0).permute(0,2,1,3).contiguous().view(B, T, -1)
+        out   = self._merge(out_h, B, T)
         return self.drop(self.o(out))
+
+    def forward_prefill(self, x):
+        """Process an initial chunk of T positions; returns (out, state)."""
+        Khf, Vhf, Qhf, B, T = self._qkv(x)
+        out_h, state = self.ace.forward_prefill(Khf, Vhf, Qhf)
+        out = self._merge(out_h, B, T)
+        return self.drop(self.o(out)), state
+
+    def forward_step(self, x, state):
+        """O(1) update for a single new position; x is [B,1,d]."""
+        Khf, Vhf, Qhf, B, T = self._qkv(x)
+        out_h, state = self.ace.forward_step(Khf, Vhf, Qhf, state)
+        out = self._merge(out_h, B, T)
+        return self.drop(self.o(out)), state
 
 
 class RACEBlock(nn.Module):
@@ -281,6 +508,25 @@ class RACEBlock(nn.Module):
         x = self.norm2(x)
         x = self.ff(x)
         return self.drop(x) + h
+
+    def _ff(self, x, h):
+        x = self.norm2(x)
+        x = self.ff(x)
+        return self.drop(x) + h
+
+    def forward_prefill(self, x):
+        h = x
+        x = self.norm1(x)
+        x, state = self.att.forward_prefill(x)
+        x = self.drop(x) + h
+        return self._ff(x, x), state
+
+    def forward_step(self, x, state):
+        h = x
+        x = self.norm1(x)
+        x, state = self.att.forward_step(x, state)
+        x = self.drop(x) + h
+        return self._ff(x, x), state
 
 
 # ----------------------------------- GPT Model ------------------------------------------
@@ -556,9 +802,37 @@ def load_lm(path, device):
 def generate(model, idx, max_new_tokens, context_length, temperature=1.0, top_k=None):
     """Sample `max_new_tokens` tokens autoregressively. `idx` is [B, T] token ids."""
     model.eval()
+
+    # RACE has no sliding-window eviction for its incremental cache (the
+    # (A,B) prefix-sum state can only grow, never forget), so only use it
+    # when the whole generation fits inside context_length -- otherwise fall
+    # back to the original full-recompute-per-step path, which re-slices
+    # idx_cond and so truncates correctly.
+    use_race_cache = (
+        getattr(model, "attn_type", None) == "race"
+        and idx.shape[1] + max_new_tokens <= context_length
+    )
+    if getattr(model, "attn_type", None) == "race" and not use_race_cache:
+        print("generate(): prompt + max_new_tokens exceeds context_length; "
+              "disabling incremental RACE cache (no sliding-window eviction) "
+              "and falling back to full recompute per step.")
+
+    cache = None
     for _ in range(max_new_tokens):
-        idx_cond = idx[:, -context_length:]            # never exceed the trained context
-        logits   = model(idx_cond)[:, -1, :]           # last-step logits [B, V]
+        if use_race_cache:
+            if cache is None:
+                # Prefill once: builds the running per-layer (A,B) prefix-sum
+                # state so every later step is an O(1) update instead of a
+                # full O(T) recompute over the whole growing context.
+                idx_cond = idx[:, -context_length:]
+                logits, cache = model.forward_prefill(idx_cond)
+            else:
+                pos = idx.shape[1] - 1   # absolute position of the last-appended token
+                logits, cache = model.forward_step(idx[:, -1:], cache, pos)
+            logits = logits[:, -1, :]
+        else:
+            idx_cond = idx[:, -context_length:]            # never exceed the trained context
+            logits   = model(idx_cond)[:, -1, :]           # last-step logits [B, V]
         logits   = logits / max(temperature, 1e-6)
         if top_k is not None:
             v, _   = torch.topk(logits, min(top_k, logits.size(-1)))
@@ -566,14 +840,16 @@ def generate(model, idx, max_new_tokens, context_length, temperature=1.0, top_k=
         probs    = torch.softmax(logits, dim=-1)
         idx_next = torch.multinomial(probs, num_samples=1)
         idx      = torch.cat([idx, idx_next], dim=1)
-        # idx_cond's length grows by one token every step, so RACE's O(T)
-        # prefix-sum buffers (BatchedACE.forward) never come back the same
-        # shape twice. MPS's caching allocator can't reuse the previous
-        # step's freed blocks against a new size, so they pile up instead
-        # of being reclaimed -- unified memory (backing both process RSS and
-        # the OS swapfile) ratchets toward the machine's full capacity over
-        # a long generation loop. Release them explicitly every step.
-        if idx.device.type == "mps" and hasattr(torch.mps, "empty_cache"):
+        # Without the RACE cache, idx_cond's length grows by one token every
+        # step, so the O(T) prefix-sum buffers (BatchedACE.forward) never
+        # come back the same shape twice. MPS's caching allocator can't
+        # reuse the previous step's freed blocks against a new size, so they
+        # pile up instead of being reclaimed -- unified memory (backing both
+        # process RSS and the OS swapfile) ratchets toward the machine's
+        # full capacity over a long generation loop. Release them explicitly
+        # every step. (Not needed on the cached path: state tensors stay a
+        # fixed [N,L,R]/[N,L,R,d_k] shape across steps.)
+        if not use_race_cache and idx.device.type == "mps" and hasattr(torch.mps, "empty_cache"):
             torch.mps.empty_cache()
     return idx
 

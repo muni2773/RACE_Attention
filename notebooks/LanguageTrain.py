@@ -537,8 +537,14 @@ class RACEAttention(nn.Module):
         Khf, Vhf, Qhf = pack(K), pack(V), pack(Q)
         # single-shot causal ACE
         out_h = self.ace(Khf, Vhf, Qhf)       # [M, B, T, H, d_k]
-        # merge ensembles & heads
-        out   = out_h.mean(0).permute(0,2,1,3).contiguous().view(B, T, -1)
+        # merge ensembles & heads: mean(0) already yields [B,T,H,d_k], the
+        # right order to flatten heads per position -- no permute needed (a
+        # prior version here added .permute(0,2,1,3) before the view, which
+        # reads the flattened [B,H,T,d_k] buffer back out as [B,T,H*d_k]:
+        # that scrambles heads across positions in a way that depends on the
+        # *current* T, entangling different sequence lengths instead of
+        # being causal per position -- see LanguageInfer.py's RACEAttention._merge).
+        out   = out_h.mean(0).contiguous().view(B, T, -1)
         return self.drop(self.o(out))
 
 

@@ -219,8 +219,72 @@ std::vector<Tensor> race_prefix_mean_flat_bw(
     return {gW, gV};
 }
 
+// Same as race_prefix_mean_flat, but also returns the running totals at
+// t=T-1 (A_final[NS], B_final[NS,D]) so a caller can seed an incremental
+// decode cache without a second pass over T.
+std::vector<Tensor> race_prefix_mean_flat_state(Tensor probsK_flat, Tensor V_flat, double eps)
+{
+    check_float32_contig(probsK_flat, "probsK_flat", 2);
+    check_float32_contig(V_flat, "V_flat", 3);
+    TORCH_CHECK(probsK_flat.device() == V_flat.device(), "inputs must be on same device");
+    TORCH_CHECK(probsK_flat.size(0) == V_flat.size(0) && probsK_flat.size(1) == V_flat.size(1),
+                "NS and T must match between probsK_flat and V_flat");
+
+    const int64_t NS = probsK_flat.size(0);
+    const int64_t T = probsK_flat.size(1);
+    const int64_t D = V_flat.size(2);
+
+    auto E = at::empty({NS, T, D}, V_flat.options());
+    auto A_final = at::empty({NS}, V_flat.options());
+    auto B_final = at::empty({NS, D}, V_flat.options());
+
+    const float *PK = probsK_flat.data_ptr<float>();
+    const float *VV = V_flat.data_ptr<float>();
+    float *EO = E.data_ptr<float>();
+    float *AF = A_final.data_ptr<float>();
+    float *BF = B_final.data_ptr<float>();
+
+    const int64_t stridePK_NS = T;
+    const int64_t strideV_NS = T * D;
+    const int64_t strideE_NS = T * D;
+    const int64_t strideV_T = D;
+
+#pragma omp parallel for
+    for (int64_t ns = 0; ns < NS; ++ns)
+    {
+        double A = 0.0;
+        std::vector<double> B(D, 0.0);
+
+        const float *pk_ns = PK + ns * stridePK_NS;
+        const float *v_ns = VV + ns * strideV_NS;
+        float *e_ns = EO + ns * strideE_NS;
+
+        for (int64_t t = 0; t < T; ++t)
+        {
+            const float w = pk_ns[t];
+            const float *v = v_ns + t * strideV_T;
+            float *e = e_ns + t * strideV_T;
+
+            A += static_cast<double>(w);
+            const double inv = 1.0 / (A + eps);
+            for (int64_t d = 0; d < D; ++d)
+            {
+                B[d] += static_cast<double>(w) * static_cast<double>(v[d]);
+                e[d] = static_cast<float>(B[d] * inv);
+            }
+        }
+
+        AF[ns] = static_cast<float>(A);
+        for (int64_t d = 0; d < D; ++d)
+            BF[ns * D + d] = static_cast<float>(B[d]);
+    }
+    return {E, A_final, B_final};
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 {
     m.def("race_prefix_mean_flat", &race_prefix_mean_flat, "Race prefix mean (probsK[NS,T], V[NS,T,D])");
     m.def("race_prefix_mean_flat_bw", &race_prefix_mean_flat_bw, "Race prefix mean backward (flat)");
+    m.def("race_prefix_mean_flat_state", &race_prefix_mean_flat_state,
+          "Race prefix mean (flat) + final (A,B) totals for incremental-decode cache seeding");
 }

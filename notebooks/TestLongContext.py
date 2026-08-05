@@ -21,7 +21,7 @@ import random
 import subprocess
 import sys
 
-TARGET_TOKENS = 51000
+TARGET_TOKENS = 75000
 CHARS_PER_TOKEN = 100000 / 22600  # measured: 100,000 chars -> 22,600 tokens
 TARGET_LEN = int(TARGET_TOKENS * CHARS_PER_TOKEN)  # ~442,478 characters
 SECRET_CODE = "ZX-7749-QUARTZ"
